@@ -50,11 +50,12 @@ function dynamic_node(build: ChunkBuild, el: Element, getter: () => any) {
 function construct_child(
 	build: ChunkBuild,
 	el: Element,
+	ns: string,
 	child: LiteElement['children'][number],
 	args: any[],
 ) {
 	if (typeof (child as any)?.tag === 'string') {
-		let _child = construct_el(build, child as any, args);
+		let _child = construct_el(build, child as any, ns, args);
 		el.append(_child);
 	} else if ((child as any)?.type === 'do') {
 		build.__el_stack.push(el);
@@ -74,8 +75,9 @@ function construct_child(
 	}
 }
 
-function construct_el(build: ChunkBuild, lite: LiteElement, args: any[]): Element {
-	let el = document.createElement(lite.tag);
+function construct_el(build: ChunkBuild, lite: LiteElement, ns: string, args: any[]): Element {
+	if (lite.tag == 'svg') ns = 'http://www.w3.org/2000/svg';
+	let el = ns ? document.createElementNS(ns, lite.tag) : document.createElement(lite.tag);
 	for (let { attr, value } of lite.attrs) {
 		let arg = typeof value === 'string' ? value : args[value];
 		if (attr.startsWith(on_prefix)) {
@@ -86,7 +88,7 @@ function construct_el(build: ChunkBuild, lite: LiteElement, args: any[]): Elemen
 			build.effect(() => apply_attr(el, attr, arg()));
 		} else apply_attr(el, attr, arg);
 	}
-	for (let child of lite.children) construct_child(build, el, child, args);
+	for (let child of lite.children) construct_child(build, el, ns, child, args);
 	return el;
 }
 
@@ -142,7 +144,7 @@ export class ChunkBuild extends StoreProv {
 	}
 	/** @private append parsed chunk */
 	__add(lite: LiteElement, args: any[]) {
-		for (let child of lite.children) construct_child(this, this.cur_el, child, args);
+		for (let child of lite.children) construct_child(this, this.cur_el, '', child, args);
 	}
 }
 

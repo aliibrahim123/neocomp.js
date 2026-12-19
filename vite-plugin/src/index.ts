@@ -1,168 +1,86 @@
+import { isAbsolute, relative, resolve } from 'node:path';
 import type { Plugin } from 'vite';
-import { resolve } from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { parse } from '@neocomp/core/html-parser';
+import MagicString from 'magic-string';
+import { walk } from 'oxc-walker';
 
 export interface Options {
-	include: string[];
+	/** Directories to process, relative to Vite's `root`. Defaults to the whole root. */
+	include?: string[];
 }
 
-const defaultOptions: Options = {
-	include: ['./src/'],
-};
+const SCRIPT_RE = /\.[cm]?[jt]sx?$/;
+const NODE_MODULES_RE = /[\\/]node_modules[\\/]/;
 
-export function neocomp(options: Options): Plugin {
-	let opts = { ...defaultOptions, ...options };
-	opts.include = opts.include.map((dir) => resolve(dir));
+export function neocomp(options: Options = {}): Plugin {
+	let include: string[] = [];
 
 	return {
-		enforce: 'pre',
-		name: 'neo-template',
-		async load(id) {
-			let path = resolve(id);
-			let file: string;
-			if (opts.include.some((dir) => path.startsWith(dir))) {
-				try {
-					file = await readFile(path, { encoding: 'utf-8' });
-				} catch (_error) {
-					throw new Error(`neocomp: no file at path ${path}`);
-				}
+		name: 'neocomp',
 
-				return { code: compile_templates(file, opts) };
-			}
+		configResolved(config) {
+			include = (options.include ?? ['.']).map((dir) => resolve(config.root, dir));
+		},
+
+		async transform(code, id) {
+			const file = id.split('?', 1)[0];
+			console.log(id, file);
+			if (!SCRIPT_RE.test(file) || NODE_MODULES_RE.test(file)) return null;
+			if (
+				!include.some((dir) => {
+					const rel = relative(dir, resolve(file));
+					return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+				})
+			)
+				return null;
+
+			if (!code.includes('html`')) return null;
+
+			const chunks: string[] = [];
+			const fail = (msg: string, pos: number): never => this.error(`neocomp: ${msg}`, pos);
+
+			let editor = new MagicString(code);
+			walk(this.parse(code), {
+				enter: (node) => {
+					if (node.type !== 'TaggedTemplateExpression') return;
+					if (node.tag.type !== 'Identifier' || node.tag.name !== 'html') return;
+
+					const quasis = node.quasi.quasis;
+					const chunkId = chunks.length;
+					chunks.push('');
+
+					const parts = quasis.map((q) => {
+						if (q.value.cooked == null)
+							fail('invalid escape sequence in html template', q.start);
+						return q.value.cooked as string;
+					});
+
+					quasis.forEach((q, i) => {
+						const isFirst = i === 0;
+						const isLast = i === quasis.length - 1;
+						const before = code[q.start - 1];
+						const after = code.slice(q.end, q.end + (isLast ? 1 : 2));
+						if (before !== (isFirst ? '`' : '}') || after !== (isLast ? '`' : '${')) {
+							fail('unexpected template element range from parser', q.start);
+						}
+						editor.overwrite(
+							q.start - 1,
+							q.start,
+							isFirst ? `.__add(__neocomp_chunk_${chunkId}, [` : ', ',
+						);
+						if (q.end > q.start) editor.remove(q.start, q.end);
+						if (isLast) editor.overwrite(q.end, q.end + 1, '])');
+						else editor.remove(q.end, q.end + 2);
+					});
+
+					chunks[chunkId] =
+						`const __neocomp_chunk_${chunkId} = ${JSON.stringify(parse(parts))};`;
+				},
+			});
+			if (chunks.length === 0) return null;
+
+			editor.prepend(chunks.join('\n') + '\n');
+			return { code: editor.toString(), map: editor.generateMap({ hires: 'boundary' }) };
 		},
 	};
-}
-
-function resolve_escapes(str: string) {
-	return str.replaceAll(/\\(['"`ntr]|x..|u{[^}]+}|u....)/g, (_match, code) => {
-		if (code === "'") return "'";
-		if (code === '"') return '"';
-		if (code === '`') return '`';
-		if (code === 'n') return '\n';
-		if (code === 't') return '\t';
-		if (code === 'r') return '\r';
-		if (code.startsWith('x')) return String.fromCharCode(parseInt(code.slice(1), 16));
-		if (code.startsWith('u{')) return String.fromCodePoint(parseInt(code.slice(2, -1), 16));
-		return String.fromCodePoint(parseInt(code.slice(1), 16));
-	});
-}
-
-function find_unescaped(src: string, char: string, start: number): number {
-	let i = start;
-	while (true) {
-		i = src.indexOf(char, i);
-		if (i === -1) return -1;
-
-		let backslash_count = 0;
-		let j = i - 1;
-		while (j >= 0 && src[j] === '\\') {
-			backslash_count++;
-			j--;
-		}
-		if (backslash_count % 2 === 0) return i;
-		i++;
-	}
-}
-
-type Context = {
-	ind: number;
-	chunks: (string | null)[];
-	result: string[];
-};
-
-type TemplateCallbacks = {
-	part: (part: string) => void;
-	before_arg: () => void;
-	after_arg: () => void;
-};
-
-function skip_template(src: string, ctx: Context) {
-	ctx.result.push('`');
-	walk_template(src, ctx, {
-		part: (part) => ctx.result.push(part),
-		before_arg: () => ctx.result.push('${'),
-		after_arg: () => ctx.result.push('}'),
-	});
-	ctx.result.push('`');
-}
-
-function walk_template(src: string, ctx: Context, callbacks: TemplateCallbacks) {
-	ctx.ind += 1;
-
-	while (true) {
-		let end = find_unescaped(src, '`', ctx.ind);
-		if (end === -1) throw new Error('unclosed template');
-		let next_arg = find_unescaped(src, '${', ctx.ind);
-		if (next_arg > end) next_arg = -1;
-
-		let part = src.slice(ctx.ind, next_arg == -1 ? end : next_arg);
-		callbacks.part(part);
-
-		if (next_arg === -1) {
-			ctx.ind = end + 1;
-			break;
-		}
-
-		let last_stop = next_arg + 2;
-		ctx.ind = last_stop;
-		callbacks.before_arg();
-		let curly_depth = 1;
-
-		while (true) {
-			let cur_char = src[ctx.ind];
-			if (cur_char === '{') curly_depth += 1;
-			if (cur_char === '}') curly_depth -= 1;
-			if (curly_depth === 0) break;
-
-			if (cur_char === "'" || cur_char === '"') {
-				ctx.ind = find_unescaped(src, cur_char, ctx.ind + 1);
-				if (ctx.ind === -1) throw new Error('unclosed string');
-			}
-
-			if (cur_char === '`') {
-				ctx.result.push(src.slice(last_stop, ctx.ind));
-
-				if (src.slice(ctx.ind - 4, ctx.ind) === 'html') compile_template(src, ctx);
-				else skip_template(src, ctx);
-
-				last_stop = ctx.ind;
-				continue;
-			}
-			ctx.ind += 1;
-		}
-
-		ctx.result.push(src.slice(last_stop, ctx.ind));
-		ctx.ind += 1;
-		callbacks.after_arg();
-	}
-}
-
-function compile_template(src: string, ctx: Context) {
-	let parts: string[] = [];
-	let id = ctx.chunks.length;
-	ctx.result.push(`.__add(__neocomp_chunk_${id}, [`);
-	ctx.chunks.push(null);
-	walk_template(src, ctx, {
-		part: (part) => parts.push(resolve_escapes(part)),
-		before_arg: () => {},
-		after_arg: () => ctx.result.push(', '),
-	});
-	ctx.result.push('])');
-	ctx.chunks[id] = `const __neocomp_chunk_${id} = ${JSON.stringify(parse(parts))};\n`;
-}
-
-function compile_templates(src: string, _opts: Options): string {
-	let ctx: Context = { ind: 0, chunks: [], result: [] };
-	while (ctx.ind < src.length) {
-		let next_template = find_unescaped(src, '`', ctx.ind);
-		ctx.result.push(src.slice(ctx.ind, next_template === -1 ? src.length : next_template));
-
-		if (next_template === -1) break;
-		ctx.ind = next_template;
-
-		if (src.slice(next_template - 4, next_template) === 'html') compile_template(src, ctx);
-		else skip_template(src, ctx);
-	}
-	return ctx.chunks.join('') + ctx.result.join('');
 }

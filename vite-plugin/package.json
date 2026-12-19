@@ -1,6 +1,6 @@
 {
 	"name": "@neocomp/vite-plugin",
-	"version": "0.1.3",
+	"version": "0.1.4",
 	"description": "vite plugin for neocomp",
 	"author": "aliibrahim123",
 	"type": "module",
@@ -15,10 +15,12 @@
 	},
 	"license": "MIT",
 	"dependencies": {
-		"vite": "^8.0.16",
-		"@neocomp/core": "^0.1.2"
+		"@neocomp/core": "^0.1.3",
+		"magic-string": "^1.5.1",
+		"oxc-walker": "^1.1.1",
+		"vite": "^8.4.4"
 	},
 	"devDependencies": {
-		"@types/node": "^26.0.0"
+		"@types/node": "^26.6.12"
 	}
 }
