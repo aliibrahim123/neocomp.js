@@ -1,6 +1,6 @@
 {
 	"name": "@neocomp/vite-plugin",
-	"version": "0.1.4",
+	"version": "0.1.5",
 	"description": "vite plugin for neocomp",
 	"author": "aliibrahim123",
 	"type": "module",

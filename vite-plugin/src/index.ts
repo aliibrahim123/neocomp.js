@@ -24,7 +24,7 @@ export function neocomp(options: Options = {}): Plugin {
 
 		async transform(code, id) {
 			const file = id.split('?', 1)[0];
-			console.log(id, file);
+
 			if (!SCRIPT_RE.test(file) || NODE_MODULES_RE.test(file)) return null;
 			if (
 				!include.some((dir) => {
